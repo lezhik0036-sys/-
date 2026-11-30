@@ -23,7 +23,9 @@ jobs:
       # supply backend_url when manually dispatching from GitHub Actions.
       FASTAPI_URL: ${{ inputs.backend_url || vars.MAMA_FASTAPI_BASE_URL }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -121,9 +123,23 @@ jobs:
           }
           missing = [f"{method.upper()} {route}" for route, method in required.items()
                      if method not in paths.get(route, {})]
+          family = [
+              ("/v1/family/device-key-challenges", "post"),
+              ("/v1/family/device-invitations", "post"),
+              ("/v1/family/consents", "post"),
+              ("/v1/family/links", "post"),
+              ("/v1/family/devices", "get"),
+              ("/v1/family/devices/{device_id}", "delete"),
+              ("/v1/family/my-devices/{device_id}/parent", "delete"),
+              ("/v1/family/authority", "post"),
+              ("/v1/family/authority", "delete"),
+          ]
+          missing += [f"{method.upper()} {route}" for route, method in family
+                      if method not in paths.get(route, {})]
           if missing:
               raise SystemExit("FastAPI live contract missing: " + ", ".join(missing))
-          print("Live MAMA account + Trusted Exit API contract: PASS")
+          print("Live MAMA account + Trusted Exit + Family API contract: PASS (20 operations)")
+          print("Family route presence does not prove guardian approval or successful pairing.")
           print("NOTE: existence of API routes is NOT proof of SMS delivery or contact verification.")
           PY
       # Verify the running API rejects unauthenticated account-data reads.
@@ -178,10 +194,13 @@ jobs:
           set -euo pipefail
           apk=app/build/outputs/apk/pilot/app-pilot.apk
           tools_dir="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)"
-          "${tools_dir}apksigner" verify --print-certs "$apk" | grep -i 'SHA-256' || true
-          if [ -z "${MAMA_PILOT_KEYSTORE:-}" ]; then
-            echo "::error::pilot APK was not signed with the stable keystore"; exit 1
+          test -s "${MAMA_PILOT_KEYSTORE:?missing stable keystore}"
+          expected="$(keytool -exportcert -keystore "$MAMA_PILOT_KEYSTORE" -alias "$MAMA_PILOT_KEY_ALIAS" -storepass:env MAMA_PILOT_STORE_PASSWORD | sha256sum | cut -d ' ' -f 1)"
+          actual="$("${tools_dir}apksigner" verify --print-certs "$apk" | awk -F ': ' '/^Signer #[0-9]+ certificate SHA-256 digest:/{print tolower($2)}')"
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$actual" != "$expected" ]]; then
+            echo "::error::Pilot signer does not match the configured stable keystore certificate"; exit 1
           fi
+          echo "Verified signer SHA-256: $actual"
           echo "Signed with the STABLE pilot keystore (updatable fleet)."
       - name: Verify NO test codes or simulated credits
         shell: bash
@@ -207,15 +226,25 @@ jobs:
             echo "::error::Real Pilot must send SMS through Ktor, never through Android."
             exit 1
           fi
+      - name: Inspect the actual pilot DEX for release-only behavior
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/check-pilot-apk.py app/build/outputs/apk/pilot/app-pilot.apk "$FASTAPI_URL"
       - name: Archive exact APK and SHA-256
+        id: package
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p out
-          cp app/build/outputs/apk/pilot/app-pilot.apk out/MAMA-0.8.23-real-server-pilot.apk
-          (cd out && sha256sum MAMA-0.8.23-real-server-pilot.apk | tee MAMA-0.8.23-real-server-pilot.apk.sha256)
+          version="$(sed -n 's/^[[:space:]]*versionName = "\([A-Za-z0-9._-]*\)"[[:space:]]*$/\1/p' app/build.gradle.kts)"
+          [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+          name="MAMA-$version-real-server-pilot.apk"
+          cp app/build/outputs/apk/pilot/app-pilot.apk "out/$name"
+          (cd out && sha256sum "$name" | tee "$name.sha256")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: MAMA-0.8.23-real-server-pilot
+          name: MAMA-${{ steps.package.outputs.version }}-real-server-pilot
           path: out/*
           retention-days: 14
